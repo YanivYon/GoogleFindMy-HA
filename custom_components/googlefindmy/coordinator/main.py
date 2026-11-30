@@ -158,6 +158,7 @@ from ..const import (
     # Required symbols provided by const.py (5.1-A)
     EVENT_AUTH_ERROR,
     EVENT_AUTH_OK,
+    FEATURE_BLE_FIRST_ENABLED,
     OPT_AUTOMATIC_POLLING_CHANGED_AT,
     OPT_AUTOMATIC_POLLING_DISABLED,
     OPT_AUTOMATIC_POLLING_ENABLED,
@@ -168,6 +169,7 @@ from ..const import (
     coerce_device_id_list,
     coerce_ignored_mapping,
 )
+from .ble_presence import BlePresenceManager
 from ..ha_typing import DataUpdateCoordinator, callback
 from ..NovaApi.ExecuteAction.LocatePhone.phone_status import PhoneStatus
 from ..phone_identity import is_phone_id
@@ -1226,6 +1228,15 @@ class GoogleFindMyCoordinator(
                 EVENT_DEVICE_REGISTRY_UPDATED, self._handle_dr_event
             )
 
+        # BLE-first hybrid: setup presence manager if feature is enabled
+        if FEATURE_BLE_FIRST_ENABLED:
+            if not hasattr(self, "_ble_manager") or self._ble_manager is None:
+                self._ble_manager: BlePresenceManager | None = BlePresenceManager(
+                    self.hass, self
+                )
+                await self._ble_manager.async_setup()
+                _LOGGER.debug("BLE-first: BlePresenceManager initialised")
+
     async def _async_on_hass_stop(self, _event: Event) -> None:
         """Cancel the in-flight poll cycle when Home Assistant stops.
 
@@ -1380,6 +1391,11 @@ class GoogleFindMyCoordinator(
             except Exception:
                 pass
             self._dr_unsub = None
+        # Shutdown BLE presence manager
+        ble_manager = getattr(self, "_ble_manager", None)
+        if ble_manager is not None:
+            await ble_manager.async_shutdown()
+            self._ble_manager = None
         # The short-retry callback was cancelled by ``_async_cancel_poll_cycle``
         # above; nothing between there and here suspends, so nothing can arm it
         # again before this point.

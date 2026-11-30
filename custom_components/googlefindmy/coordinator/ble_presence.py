@@ -1,0 +1,302 @@
+# custom_components/googlefindmy/coordinator/ble_presence.py
+"""BLE-first presence manager: suppress Google polling when a tracker is locally visible.
+
+State machine per device:
+  BLE_PRESENT        – BLE advertisement seen recently → auto-polling OFF
+  BLE_MISSING_GRACE  – BLE absent, still within grace period → auto-polling OFF
+  REMOTE             – BLE absent > grace period → auto-polling ON (every 15 min)
+  SCANNER_UNAVAILABLE – Bermuda not installed → pass-through (no change to polling)
+
+Bermuda (https://github.com/jleinenbach/bermuda) is the BLE scanner used to detect
+devices. It must be installed and running. For FMDN trackers (rotating EIDs, e.g.
+UGREEN FineTrack) the jleinenbach/bermuda fork with FMDN/EID support is required.
+
+Auto-discovery: for each GoogleFindMy device the manager tries to find a matching
+Bermuda entity by sanitising the device's display name and looking for a
+``device_tracker.bermuda_<name>`` entity. A manual override per device is supported
+via the ``OPT_BLE_ENTITY_ID`` subentry option (future UI).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from enum import Enum
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+
+_LOGGER = logging.getLogger(__name__)
+
+from ..const import BLE_GRACE_PERIOD_S, BLE_REMOTE_POLL_INTERVAL_S, BLE_SEEN_MAX_AGE_S
+
+# Bermuda integration domain used to detect whether it is installed.
+_BERMUDA_DOMAIN = "bermuda"
+
+# Entity-ID prefix used by Bermuda for tracker entities.
+_BERMUDA_ENTITY_PREFIX = "device_tracker.bermuda_"
+
+# Attribute name on Bermuda entities that carries the last-seen Unix timestamp.
+_ATTR_LAST_SEEN = "last_seen"
+
+
+class BleState(str, Enum):
+    BLE_PRESENT = "ble_present"
+    BLE_MISSING_GRACE = "ble_missing_grace"
+    REMOTE = "remote"
+    SCANNER_UNAVAILABLE = "scanner_unavailable"
+
+
+def _sanitize_name(name: str) -> str:
+    """Convert a device display name to the slug Bermuda uses in entity IDs."""
+    return name.lower().replace(" ", "_").replace("-", "_")
+
+
+class BlePresenceManager:
+    """Manage per-device BLE presence and steer Google auto-polling accordingly.
+
+    Call ``async_tick()`` periodically (e.g. every 60 s) from the coordinator.
+    Call ``async_setup()`` once during coordinator setup.
+    Call ``async_shutdown()`` on coordinator unload.
+    """
+
+    def __init__(self, hass: HomeAssistant, coordinator: Any) -> None:
+        self._hass = hass
+        self._coordinator = coordinator
+        # device_id -> BleState
+        self._states: dict[str, BleState] = {}
+        # device_id -> monotonic timestamp when BLE was first absent
+        self._absent_since: dict[str, float] = {}
+        # device_id -> monotonic timestamp of last Google locate triggered by us
+        self._last_remote_poll: dict[str, float] = {}
+        # device_id -> resolved Bermuda entity_id (cached after first lookup)
+        self._entity_cache: dict[str, str | None] = {}
+        self._bermuda_available: bool | None = None  # None = not yet checked
+        self._unsub: Any = None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def async_setup(self) -> None:
+        """Subscribe to HA state changes for fast BLE-present detection."""
+        from homeassistant.core import callback
+        from homeassistant.helpers.event import async_track_state_change_event
+
+        @callback
+        def _on_state_change(event: Any) -> None:
+            entity_id: str = event.data.get("entity_id", "")
+            if entity_id.startswith(_BERMUDA_ENTITY_PREFIX):
+                self._hass.async_create_task(self._async_handle_state_change(entity_id))
+
+        self._unsub = async_track_state_change_event(
+            self._hass,
+            [],  # empty list = subscribe to all; filtered in callback
+            _on_state_change,
+        )
+
+    async def async_shutdown(self) -> None:
+        """Unsubscribe listeners."""
+        if self._unsub is not None:
+            self._unsub()
+            self._unsub = None
+
+    # ------------------------------------------------------------------
+    # Main tick – called by coordinator every ~60 s
+    # ------------------------------------------------------------------
+
+    async def async_tick(self, devices: list[dict[str, Any]]) -> None:
+        """Update BLE states for all devices and adjust polling accordingly.
+
+        ``devices`` is the full device list from the last Google fetch
+        (same list passed to the poll cycle).
+        """
+        if not await self._async_is_bermuda_available():
+            return  # SCANNER_UNAVAILABLE – leave polling unchanged
+
+        now = time.monotonic()
+        for dev in devices:
+            dev_id: str = dev.get("id", "")
+            if not dev_id:
+                continue
+            name: str = dev.get("name", "") or dev_id
+            await self._async_update_device(dev_id, name, now)
+
+    # ------------------------------------------------------------------
+    # Per-device state machine
+    # ------------------------------------------------------------------
+
+    async def _async_update_device(
+        self, device_id: str, name: str, now: float
+    ) -> None:
+        ble_seen = await self._async_is_ble_present(device_id, name)
+        current = self._states.get(device_id, BleState.SCANNER_UNAVAILABLE)
+
+        if ble_seen:
+            if current != BleState.BLE_PRESENT:
+                _LOGGER.debug(
+                    "BLE-first: %s is now BLE_PRESENT – disabling Google auto-poll",
+                    device_id,
+                )
+            self._states[device_id] = BleState.BLE_PRESENT
+            self._absent_since.pop(device_id, None)
+            self._coordinator.async_set_automatic_polling(device_id, False)
+            return
+
+        # BLE not seen
+        absent_since = self._absent_since.setdefault(device_id, now)
+        absent_s = now - absent_since
+
+        if absent_s < BLE_GRACE_PERIOD_S:
+            if current != BleState.BLE_MISSING_GRACE:
+                _LOGGER.debug(
+                    "BLE-first: %s not seen (grace %ds/%ds) – polling still off",
+                    device_id,
+                    int(absent_s),
+                    BLE_GRACE_PERIOD_S,
+                )
+            self._states[device_id] = BleState.BLE_MISSING_GRACE
+            self._coordinator.async_set_automatic_polling(device_id, False)
+            return
+
+        # Grace period expired → REMOTE
+        if current != BleState.REMOTE:
+            _LOGGER.info(
+                "BLE-first: %s absent >%d min – switching to REMOTE Google polling",
+                device_id,
+                BLE_GRACE_PERIOD_S // 60,
+            )
+            self._states[device_id] = BleState.REMOTE
+            self._coordinator.async_set_automatic_polling(device_id, True)
+            # Trigger an immediate poll for this device
+            self._coordinator.force_poll_due()
+            self._last_remote_poll[device_id] = now
+            return
+
+        # Already REMOTE – check if 15 min interval elapsed
+        last_poll = self._last_remote_poll.get(device_id, 0.0)
+        if now - last_poll >= BLE_REMOTE_POLL_INTERVAL_S:
+            _LOGGER.debug(
+                "BLE-first: %s REMOTE – triggering Google poll (interval %d min)",
+                device_id,
+                BLE_REMOTE_POLL_INTERVAL_S // 60,
+            )
+            self._coordinator.force_poll_due()
+            self._last_remote_poll[device_id] = now
+
+    async def _async_handle_state_change(self, entity_id: str) -> None:
+        """React immediately when a Bermuda entity changes state."""
+        # Find which device this entity belongs to
+        for dev_id, cached_entity in self._entity_cache.items():
+            if cached_entity == entity_id:
+                # Re-evaluate this device immediately
+                current_state = self._states.get(dev_id)
+                if current_state in (BleState.REMOTE, BleState.BLE_MISSING_GRACE):
+                    state = self._hass.states.get(entity_id)
+                    if state and self._is_state_present(state):
+                        _LOGGER.debug(
+                            "BLE-first: %s BLE signal restored (state change) – disabling Google poll",
+                            dev_id,
+                        )
+                        self._states[dev_id] = BleState.BLE_PRESENT
+                        self._absent_since.pop(dev_id, None)
+                        self._coordinator.async_set_automatic_polling(dev_id, False)
+                break
+
+    # ------------------------------------------------------------------
+    # Bermuda helpers
+    # ------------------------------------------------------------------
+
+    async def _async_is_bermuda_available(self) -> bool:
+        """Return True if the Bermuda integration is loaded."""
+        if self._bermuda_available is None:
+            self._bermuda_available = _BERMUDA_DOMAIN in self._hass.config.components
+        return self._bermuda_available
+
+    async def _async_is_ble_present(self, device_id: str, name: str) -> bool:
+        """Return True if Bermuda reports this device as recently seen."""
+        entity_id = await self._async_resolve_bermuda_entity(device_id, name)
+        if entity_id is None:
+            return False
+
+        state = self._hass.states.get(entity_id)
+        if state is None:
+            return False
+
+        return self._is_state_present(state)
+
+    def _is_state_present(self, state: Any) -> bool:
+        """Return True if a Bermuda entity state indicates BLE presence."""
+        # Bermuda device_tracker: state is "home" / "not_home" / zone name
+        if state.state in ("home", "Home"):
+            return True
+
+        # Bermuda may also expose a last_seen timestamp attribute
+        last_seen = state.attributes.get(_ATTR_LAST_SEEN)
+        if last_seen is not None:
+            try:
+                import time as _time
+                age = _time.time() - float(last_seen)
+                return age < BLE_SEEN_MAX_AGE_S
+            except (TypeError, ValueError):
+                pass
+
+        return False
+
+    async def _async_resolve_bermuda_entity(
+        self, device_id: str, name: str
+    ) -> str | None:
+        """Find the Bermuda entity_id for this GoogleFindMy device.
+
+        First checks the cache, then tries name-based auto-discovery.
+        Returns None if no matching entity is found.
+        """
+        if device_id in self._entity_cache:
+            return self._entity_cache[device_id]
+
+        # Try sanitised name match
+        slug = _sanitize_name(name)
+        candidate = f"{_BERMUDA_ENTITY_PREFIX}{slug}"
+        if self._hass.states.get(candidate) is not None:
+            _LOGGER.debug(
+                "BLE-first: matched %s → %s", device_id, candidate
+            )
+            self._entity_cache[device_id] = candidate
+            return candidate
+
+        # Scan all Bermuda entities for a partial name match
+        all_states = self._hass.states.async_all(_BERMUDA_ENTITY_PREFIX.split(".")[0])
+        for s in all_states:
+            if not s.entity_id.startswith(_BERMUDA_ENTITY_PREFIX):
+                continue
+            friendly = (s.attributes.get("friendly_name") or "").lower()
+            if slug in friendly or slug in s.entity_id:
+                _LOGGER.debug(
+                    "BLE-first: fuzzy-matched %s → %s", device_id, s.entity_id
+                )
+                self._entity_cache[device_id] = s.entity_id
+                return s.entity_id
+
+        _LOGGER.debug(
+            "BLE-first: no Bermuda entity found for %s (name=%s) – treating as absent",
+            device_id,
+            name,
+        )
+        self._entity_cache[device_id] = None
+        return None
+
+    # ------------------------------------------------------------------
+    # Diagnostics
+    # ------------------------------------------------------------------
+
+    def get_state(self, device_id: str) -> BleState:
+        """Return the current BLE state for a device (for diagnostics)."""
+        return self._states.get(device_id, BleState.SCANNER_UNAVAILABLE)
+
+    def get_absent_seconds(self, device_id: str) -> float | None:
+        """Return how long (s) this device has been BLE-absent, or None."""
+        since = self._absent_since.get(device_id)
+        if since is None:
+            return None
+        return time.monotonic() - since

@@ -1788,6 +1788,15 @@ class PollingOperations(_MixinBase):
                     )
 
             # 3) Decide whether to trigger a poll cycle (monotonic clock)
+            # BLE-first: update presence states before building the poll list so
+            # that BLE_PRESENT / GRACE devices are excluded via is_automatic_polling_enabled.
+            ble_manager = getattr(self, "_ble_manager", None)
+            if ble_manager is not None:
+                try:
+                    await ble_manager.async_tick(filtered_devices)
+                except Exception as _ble_err:  # noqa: BLE001
+                    _LOGGER.debug("BLE-first tick error (non-fatal): %s", _ble_err)
+
             # Build list of devices to POLL:
             # Poll devices that have at least one enabled DR entry for this config entry;
             # if a device has no DR entry yet, include it to allow initial discovery.

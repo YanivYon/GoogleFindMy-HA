@@ -1259,6 +1259,24 @@ FCM_ZOMBIE_MAX_RECONNECTS: int = 5
 FEATURE_FMDN_FINDER_ENABLED: bool = False
 
 # --------------------------------------------------------------------------------------
+# BLE-first hybrid tracking (ble_presence.py)
+# --------------------------------------------------------------------------------------
+# When True, the coordinator checks Bermuda for local BLE presence before polling
+# Google. Auto-polling is suppressed while a tracker is locally visible. After
+# BLE_GRACE_PERIOD_S of absence Google polling resumes every BLE_REMOTE_POLL_INTERVAL_S.
+# Requires the Bermuda integration (jleinenbach/bermuda fork for FMDN/EID trackers).
+FEATURE_BLE_FIRST_ENABLED: bool = True
+
+# How long (s) a tracker may be BLE-absent before Google polling resumes.
+BLE_GRACE_PERIOD_S: int = 60 * 60  # 60 minutes
+
+# Minimum interval (s) between Google locates while tracker is REMOTE.
+BLE_REMOTE_POLL_INTERVAL_S: int = 15 * 60  # 15 minutes
+
+# Max age (s) of a Bermuda last_seen timestamp to still count as present.
+BLE_SEEN_MAX_AGE_S: int = 5 * 60  # 5 minutes
+
+# --------------------------------------------------------------------------------------
 # Events & Repairs (auth status)
 # --------------------------------------------------------------------------------------
 # Events fired by the coordinator to allow user automations.
