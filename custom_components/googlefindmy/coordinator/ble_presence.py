@@ -265,13 +265,17 @@ class BlePresenceManager:
             self._entity_cache[device_id] = candidate
             return candidate
 
-        # Scan all Bermuda entities for a partial name match
-        all_states = self._hass.states.async_all(_BERMUDA_ENTITY_PREFIX.split(".")[0])
+        # Scan all device_tracker entities for a Bermuda match by name slug.
+        # Bermuda may name entities as "device_tracker.<slug>_bermuda_tracker"
+        # (suffix style) OR "device_tracker.bermuda_<slug>" (prefix style).
+        all_states = self._hass.states.async_all("device_tracker")
         for s in all_states:
-            if not s.entity_id.startswith(_BERMUDA_ENTITY_PREFIX):
+            if _BERMUDA_DOMAIN not in s.entity_id and _BERMUDA_DOMAIN not in (
+                s.attributes.get("friendly_name") or ""
+            ).lower():
                 continue
             friendly = (s.attributes.get("friendly_name") or "").lower()
-            if slug in friendly or slug in s.entity_id:
+            if slug in s.entity_id or slug in friendly.replace(" ", "_"):
                 _LOGGER.debug(
                     "BLE-first: fuzzy-matched %s → %s", device_id, s.entity_id
                 )
