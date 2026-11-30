@@ -1,49 +1,51 @@
 # GoogleFindMy-HA — BLE-first Fork
 
-Fork von [jleinenbach/GoogleFindMy-HA](https://github.com/jleinenbach/GoogleFindMy-HA) mit BLE-first Hybrid-Tracking.
+Fork of [jleinenbach/GoogleFindMy-HA](https://github.com/jleinenbach/GoogleFindMy-HA) adding BLE-first hybrid tracking: Google Find My is used as a **fallback only** when the tracker is not reachable locally via Bluetooth.
 
-## Was ist neu
+> **Motivation:** UGREEN FineTrack and similar trackers play an unwanted search melody when Google polls for their location, even if the tracker is sitting right next to you. See [BSkando/GoogleFindMy-HA#222](https://github.com/BSkando/GoogleFindMy-HA/issues/222).
 
-### BLE-first Tracking (`FEATURE_BLE_FIRST_ENABLED`)
+## What's new
 
-Wenn ein Tracker lokal via Bluetooth sichtbar ist, wird das Google-API-Polling automatisch deaktiviert. Das verhindert, dass UGREEN FineTrack Tracker die Suchmelodie abspielen, weil Google unnötig nach ihnen sucht.
+### BLE-first hybrid tracking (`FEATURE_BLE_FIRST_ENABLED`)
 
-**State Machine pro Tracker:**
+When a tracker is visible locally via Bluetooth (detected by [Bermuda](https://github.com/jleinenbach/bermuda)), Google API polling is automatically disabled. If the tracker disappears from BLE for longer than the grace period, polling resumes.
+
+**State machine per device:**
 
 ```
-BLE sichtbar → polling AUS
-BLE weg < 60 min → polling AUS (Grace-Period)
-BLE weg > 60 min → polling AN, alle 15 min
-BLE wieder da → polling sofort AUS
-Bermuda nicht installiert → kein Eingriff (pass-through)
+BLE visible          → polling OFF
+BLE gone < 60 min   → polling OFF  (grace period)
+BLE gone > 60 min   → polling ON, every 15 min
+BLE visible again   → polling OFF immediately
+Bermuda not installed → no change (pass-through)
 ```
 
-**Voraussetzung:** [Bermuda BLE Trilateration (jleinenbach/bermuda)](https://github.com/jleinenbach/bermuda) mit FMDN-Support muss installiert sein.
+**Requirement:** [Bermuda BLE Trilateration (jleinenbach/bermuda)](https://github.com/jleinenbach/bermuda) with FMDN support must be installed and configured.
 
 ## Installation via HACS
 
 1. HACS → Custom repositories → `YanivYon/GoogleFindMy-HA` (Integration)
-2. Installieren
-3. HA neu starten
-4. GoogleFindMy als Integration hinzufügen
+2. Download / Install
+3. Restart Home Assistant
+4. Add GoogleFindMy as an integration and authenticate with Google
 
-## Bermuda Setup
+## Bermuda setup
 
-Bermuda erkennt UGREEN FineTrack Tracker automatisch über FMDN/EID sobald GoogleFindMy konfiguriert ist. Bluetooth-Adapter (RPi onboard oder ESP32 bluetooth_proxy) muss in HA aktiv sein.
+Bermuda automatically resolves UGREEN FineTrack EIDs once GoogleFindMy is configured (requires the jleinenbach/bermuda fork with FMDN/EID support). Any Bluetooth adapter works — RPi onboard Bluetooth or ESP32 bluetooth_proxy via ESPHome.
 
-## Konstanten
+## Configuration constants
 
-In `const.py` anpassbar:
+Adjustable in `const.py`:
 
-| Konstante | Standard | Beschreibung |
+| Constant | Default | Description |
 |---|---|---|
-| `FEATURE_BLE_FIRST_ENABLED` | `True` | BLE-first ein/aus |
-| `BLE_GRACE_PERIOD_S` | `3600` (60 min) | Grace-Period nach BLE-Verlust |
-| `BLE_REMOTE_POLL_INTERVAL_S` | `900` (15 min) | Google-Poll-Intervall wenn remote |
-| `BLE_SEEN_MAX_AGE_S` | `300` (5 min) | Max. Alter eines BLE-Signals |
+| `FEATURE_BLE_FIRST_ENABLED` | `True` | Enable/disable BLE-first |
+| `BLE_GRACE_PERIOD_S` | `3600` (60 min) | Grace period after BLE loss |
+| `BLE_REMOTE_POLL_INTERVAL_S` | `900` (15 min) | Google poll interval when remote |
+| `BLE_SEEN_MAX_AGE_S` | `300` (5 min) | Max age of a valid BLE signal |
 
 ## Upstream
 
-Basis: [jleinenbach/GoogleFindMy-HA](https://github.com/jleinenbach/GoogleFindMy-HA)  
+Base: [jleinenbach/GoogleFindMy-HA](https://github.com/jleinenbach/GoogleFindMy-HA)  
 Original: [BSkando/GoogleFindMy-HA](https://github.com/BSkando/GoogleFindMy-HA)  
-Upstream-README: [README.upstream.md](README.upstream.md)
+Upstream README: [README.upstream.md](README.upstream.md)
