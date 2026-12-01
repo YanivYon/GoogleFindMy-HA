@@ -152,55 +152,66 @@ class BlePresenceManager:
     # ------------------------------------------------------------------
 
     async def _async_startup_tick(self) -> None:
-        """Run one tick at startup using the coordinator's cached device list.
+        """Check BLE presence at startup and turn on Google polling for absent devices.
 
-        After a restart _absent_since and _device_names are empty.  The
-        coordinator's cached list is also empty because polling was off.
-        Force-trigger the coordinator to refresh once so we learn which
-        devices exist and can initialise their BLE states.
-
-        Critically: pre-seed _absent_since for devices that already had
-        automatic polling off before the restart, so their grace period is
-        not restarted from zero. If a device is BLE-absent now and was
-        already off before the restart, we initialise absent_since to
-        ``now - BLE_GRACE_PERIOD_S - 1`` so the state machine immediately
-        enters REMOTE on the first tick.
+        After a restart all in-memory state is gone. For every device that
+        had automatic polling disabled before the restart we check whether it
+        is currently BLE-visible. If it is not, we turn polling on immediately
+        (the device has been away since before the restart — the grace period
+        should not start from zero again).
         """
         import asyncio
+        from homeassistant.helpers.entity_registry import async_get as async_get_er
+        from ..const import OPT_AUTOMATIC_POLLING_DISABLED
 
-        # Give HA a moment to finish loading all integrations.
-        await asyncio.sleep(5)
+        # Give HA a moment to finish loading all integrations and Bermuda.
+        await asyncio.sleep(10)
 
-        cached = getattr(self._coordinator, "_last_device_list", None) or []
-        if not cached:
-            # No cached list yet — ask the coordinator for a one-shot refresh.
-            try:
-                await self._coordinator.async_refresh()
-                cached = getattr(self._coordinator, "_last_device_list", None) or []
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("BLE-first: startup refresh failed: %s", err)
-
-        if not cached:
+        if not await self._async_is_bermuda_available():
             return
 
-        # Pre-seed absent_since for devices that were already polling=off
-        # before the restart, so grace period doesn't restart from zero.
-        now = time.monotonic()
-        for dev in cached:
-            dev_id: str = dev.get("id", "")
-            if not dev_id or dev_id in self._absent_since:
-                continue
-            if not self._coordinator.is_automatic_polling_enabled(dev_id):
-                # Was already off before restart → treat as long-absent
-                # so the state machine goes directly to REMOTE if BLE-absent.
-                self._absent_since[dev_id] = now - BLE_GRACE_PERIOD_S - 60
-                _LOGGER.debug(
-                    "BLE-first: pre-seeding %s as long-absent (was polling=off before restart)",
-                    dev_id,
-                )
+        entry = getattr(self._coordinator, "config_entry", None)
+        if entry is None:
+            return
 
-        _LOGGER.debug("BLE-first: startup tick for %d device(s)", len(cached))
-        await self.async_tick(cached)
+        disabled_ids = list(entry.options.get(OPT_AUTOMATIC_POLLING_DISABLED, []))
+        if not disabled_ids:
+            return
+
+        _LOGGER.info(
+            "BLE-first: startup check for %d device(s) that had polling disabled",
+            len(disabled_ids),
+        )
+
+        er = async_get_er(self._hass)
+        now = time.monotonic()
+        for dev_id in disabled_ids:
+            # Try to find device name from entity registry
+            name = dev_id
+            for entity in er.entities.values():
+                if (
+                    entity.platform == "googlefindmy"
+                    and entity.domain == "device_tracker"
+                    and entity.unique_id
+                    and dev_id in entity.unique_id
+                ):
+                    name = entity.original_name or entity.name or dev_id
+                    break
+
+            self._device_names[dev_id] = name
+            ble_seen = await self._async_is_ble_present(dev_id, name)
+
+            if ble_seen:
+                _LOGGER.info("BLE-first: startup: %s BLE-present, keeping polling off", dev_id)
+                self._states[dev_id] = BleState.BLE_PRESENT
+            else:
+                _LOGGER.info(
+                    "BLE-first: startup: %s BLE-absent → switching to REMOTE", dev_id
+                )
+                self._absent_since[dev_id] = now - BLE_GRACE_PERIOD_S - 60
+                self._states[dev_id] = BleState.REMOTE
+                self._coordinator.async_set_automatic_polling(dev_id, True)
+                self._coordinator.force_poll_due()
 
     # ------------------------------------------------------------------
     # Main tick – called by coordinator every ~60 s
