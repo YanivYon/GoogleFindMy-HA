@@ -53,12 +53,19 @@ def _sanitize_name(name: str) -> str:
     return name.lower().replace(" ", "_").replace("-", "_")
 
 
+_SELF_TICK_INTERVAL_S: int = 5 * 60  # independent timer interval
+
+
 class BlePresenceManager:
     """Manage per-device BLE presence and steer Google auto-polling accordingly.
 
     Call ``async_tick()`` periodically (e.g. every 60 s) from the coordinator.
     Call ``async_setup()`` once during coordinator setup.
     Call ``async_shutdown()`` on coordinator unload.
+
+    A self-contained periodic timer also fires every _SELF_TICK_INTERVAL_S so
+    that grace-period expiry is detected even when all devices have polling
+    disabled (which prevents the coordinator's own poll loop from running).
     """
 
     def __init__(self, hass: HomeAssistant, coordinator: Any) -> None:
@@ -72,17 +79,21 @@ class BlePresenceManager:
         self._last_remote_poll: dict[str, float] = {}
         # device_id -> resolved Bermuda entity_id (cached after first lookup)
         self._entity_cache: dict[str, str | None] = {}
+        # device_id -> last known display name (kept for self-tick)
+        self._device_names: dict[str, str] = {}
         self._bermuda_available: bool | None = None  # None = not yet checked
         self._unsub: Any = None
+        self._unsub_timer: Any = None
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     async def async_setup(self) -> None:
-        """Subscribe to HA state changes for fast BLE-present detection."""
+        """Subscribe to HA state changes and start independent tick timer."""
         from homeassistant.core import callback
-        from homeassistant.helpers.event import async_track_state_change_event
+        from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+        from datetime import timedelta
 
         @callback
         def _on_state_change(event: Any) -> None:
@@ -96,11 +107,31 @@ class BlePresenceManager:
             _on_state_change,
         )
 
+        @callback
+        def _self_tick(_now: Any) -> None:
+            # Fire an independent tick so grace-period expiry is caught even
+            # when all devices have polling disabled (coordinator won't poll).
+            devices = [
+                {"id": dev_id, "name": self._device_names.get(dev_id, dev_id)}
+                for dev_id in list(self._absent_since.keys())
+            ]
+            if devices:
+                self._hass.async_create_task(self.async_tick(devices))
+
+        self._unsub_timer = async_track_time_interval(
+            self._hass,
+            _self_tick,
+            timedelta(seconds=_SELF_TICK_INTERVAL_S),
+        )
+
     async def async_shutdown(self) -> None:
         """Unsubscribe listeners."""
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
+        if self._unsub_timer is not None:
+            self._unsub_timer()
+            self._unsub_timer = None
 
     # ------------------------------------------------------------------
     # Main tick – called by coordinator every ~60 s
@@ -121,6 +152,7 @@ class BlePresenceManager:
             if not dev_id:
                 continue
             name: str = dev.get("name", "") or dev_id
+            self._device_names[dev_id] = name
             await self._async_update_device(dev_id, name, now)
 
     # ------------------------------------------------------------------
