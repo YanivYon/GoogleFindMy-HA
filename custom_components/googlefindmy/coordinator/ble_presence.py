@@ -158,6 +158,13 @@ class BlePresenceManager:
         coordinator's cached list is also empty because polling was off.
         Force-trigger the coordinator to refresh once so we learn which
         devices exist and can initialise their BLE states.
+
+        Critically: pre-seed _absent_since for devices that already had
+        automatic polling off before the restart, so their grace period is
+        not restarted from zero. If a device is BLE-absent now and was
+        already off before the restart, we initialise absent_since to
+        ``now - BLE_GRACE_PERIOD_S - 1`` so the state machine immediately
+        enters REMOTE on the first tick.
         """
         import asyncio
 
@@ -173,11 +180,27 @@ class BlePresenceManager:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("BLE-first: startup refresh failed: %s", err)
 
-        if cached:
-            _LOGGER.debug(
-                "BLE-first: startup tick for %d device(s)", len(cached)
-            )
-            await self.async_tick(cached)
+        if not cached:
+            return
+
+        # Pre-seed absent_since for devices that were already polling=off
+        # before the restart, so grace period doesn't restart from zero.
+        now = time.monotonic()
+        for dev in cached:
+            dev_id: str = dev.get("id", "")
+            if not dev_id or dev_id in self._absent_since:
+                continue
+            if not self._coordinator.is_automatic_polling_enabled(dev_id):
+                # Was already off before restart → treat as long-absent
+                # so the state machine goes directly to REMOTE if BLE-absent.
+                self._absent_since[dev_id] = now - BLE_GRACE_PERIOD_S - 60
+                _LOGGER.debug(
+                    "BLE-first: pre-seeding %s as long-absent (was polling=off before restart)",
+                    dev_id,
+                )
+
+        _LOGGER.debug("BLE-first: startup tick for %d device(s)", len(cached))
+        await self.async_tick(cached)
 
     # ------------------------------------------------------------------
     # Main tick – called by coordinator every ~60 s
