@@ -91,7 +91,7 @@ class BlePresenceManager:
 
     async def async_setup(self) -> None:
         """Subscribe to HA state changes and start independent tick timer."""
-        from homeassistant.core import callback
+        from homeassistant.core import EVENT_HOMEASSISTANT_STARTED, callback
         from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
         from datetime import timedelta
 
@@ -111,10 +111,16 @@ class BlePresenceManager:
         def _self_tick(_now: Any) -> None:
             # Fire an independent tick so grace-period expiry is caught even
             # when all devices have polling disabled (coordinator won't poll).
-            devices = [
-                {"id": dev_id, "name": self._device_names.get(dev_id, dev_id)}
-                for dev_id in list(self._absent_since.keys())
-            ]
+            # After a restart _absent_since is empty; fall back to the
+            # coordinator's cached device list so the state machine initialises.
+            if self._absent_since or self._device_names:
+                devices = [
+                    {"id": dev_id, "name": self._device_names.get(dev_id, dev_id)}
+                    for dev_id in list(self._absent_since.keys() | self._device_names.keys())
+                ]
+            else:
+                cached = getattr(self._coordinator, "_last_device_list", None) or []
+                devices = [{"id": d.get("id", ""), "name": d.get("name", "")} for d in cached if d.get("id")]
             if devices:
                 self._hass.async_create_task(self.async_tick(devices))
 
@@ -124,6 +130,14 @@ class BlePresenceManager:
             timedelta(seconds=_SELF_TICK_INTERVAL_S),
         )
 
+        @callback
+        def _on_ha_started(_event: Any) -> None:
+            # Force an initial tick after HA has fully started so the state
+            # machine initialises even when all devices have polling disabled.
+            self._hass.async_create_task(self._async_startup_tick())
+
+        self._hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
+
     async def async_shutdown(self) -> None:
         """Unsubscribe listeners."""
         if self._unsub is not None:
@@ -132,6 +146,38 @@ class BlePresenceManager:
         if self._unsub_timer is not None:
             self._unsub_timer()
             self._unsub_timer = None
+
+    # ------------------------------------------------------------------
+    # Startup initialisation
+    # ------------------------------------------------------------------
+
+    async def _async_startup_tick(self) -> None:
+        """Run one tick at startup using the coordinator's cached device list.
+
+        After a restart _absent_since and _device_names are empty.  The
+        coordinator's cached list is also empty because polling was off.
+        Force-trigger the coordinator to refresh once so we learn which
+        devices exist and can initialise their BLE states.
+        """
+        import asyncio
+
+        # Give HA a moment to finish loading all integrations.
+        await asyncio.sleep(5)
+
+        cached = getattr(self._coordinator, "_last_device_list", None) or []
+        if not cached:
+            # No cached list yet — ask the coordinator for a one-shot refresh.
+            try:
+                await self._coordinator.async_refresh()
+                cached = getattr(self._coordinator, "_last_device_list", None) or []
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("BLE-first: startup refresh failed: %s", err)
+
+        if cached:
+            _LOGGER.debug(
+                "BLE-first: startup tick for %d device(s)", len(cached)
+            )
+            await self.async_tick(cached)
 
     # ------------------------------------------------------------------
     # Main tick – called by coordinator every ~60 s
