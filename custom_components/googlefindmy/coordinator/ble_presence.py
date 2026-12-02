@@ -167,10 +167,10 @@ class BlePresenceManager:
         # a few seconds after the HA_STARTED event.
         await asyncio.sleep(30)
 
-        _LOGGER.warning("BLE-first: _async_startup_tick running")
+        _LOGGER.debug("BLE-first: _async_startup_tick running")
 
         if not await self._async_is_bermuda_available():
-            _LOGGER.warning("BLE-first: startup: Bermuda unavailable, skipping")
+            _LOGGER.debug("BLE-first: startup: Bermuda unavailable, skipping")
             return
 
         # Build device list from the coordinator's cache when available, or fall
@@ -209,7 +209,7 @@ class BlePresenceManager:
                         devices_by_id[dev_id] = name
 
         if not devices_by_id:
-            _LOGGER.warning("BLE-first: startup: no devices found, skipping")
+            _LOGGER.info("BLE-first: startup: no devices found, skipping")
             return
 
         # Collect all devices whose automatic polling is currently off.
@@ -222,10 +222,10 @@ class BlePresenceManager:
         ]
 
         if not devices_to_check:
-            _LOGGER.warning("BLE-first: startup: all devices have polling enabled")
+            _LOGGER.debug("BLE-first: startup: all devices have polling enabled")
             return
 
-        _LOGGER.warning(
+        _LOGGER.info(
             "BLE-first: startup check for %d device(s) with polling off",
             len(devices_to_check),
         )
@@ -236,10 +236,10 @@ class BlePresenceManager:
             ble_seen = await self._async_is_ble_present(dev_id, name)
 
             if ble_seen:
-                _LOGGER.warning("BLE-first: startup: %s BLE-present, keeping polling off", dev_id)
+                _LOGGER.info("BLE-first: startup: %s BLE-present, keeping polling off", dev_id)
                 self._states[dev_id] = BleState.BLE_PRESENT
             else:
-                _LOGGER.warning(
+                _LOGGER.info(
                     "BLE-first: startup: %s BLE-absent → switching to REMOTE", dev_id
                 )
                 self._absent_since[dev_id] = now - BLE_GRACE_PERIOD_S - 60
