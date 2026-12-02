@@ -154,15 +154,13 @@ class BlePresenceManager:
     async def _async_startup_tick(self) -> None:
         """Check BLE presence at startup and turn on Google polling for absent devices.
 
-        After a restart all in-memory state is gone. For every device that
-        had automatic polling disabled before the restart we check whether it
-        is currently BLE-visible. If it is not, we turn polling on immediately
-        (the device has been away since before the restart — the grace period
-        should not start from zero again).
+        After a restart all in-memory state is gone. For every device whose
+        polling is currently off (either explicitly disabled or never enabled),
+        we check whether it is BLE-visible. If it is not, we turn polling on
+        immediately — the device has been away since before the restart, so
+        the grace period must not start from zero again.
         """
         import asyncio
-        from homeassistant.helpers.entity_registry import async_get as async_get_er
-        from ..const import OPT_AUTOMATIC_POLLING_DISABLED
 
         # Give HA a moment to finish loading all integrations and Bermuda.
         await asyncio.sleep(10)
@@ -170,34 +168,65 @@ class BlePresenceManager:
         if not await self._async_is_bermuda_available():
             return
 
-        entry = getattr(self._coordinator, "config_entry", None)
-        if entry is None:
-            return
+        # Build device list from the coordinator's cache when available, or fall
+        # back to the entity registry. The cache may be empty after a restart
+        # when all devices had polling off (no poll ever ran since boot).
+        cached = getattr(self._coordinator, "_last_device_list", None) or []
+        devices_by_id: dict[str, str] = {
+            d["id"]: d.get("name", "") or d["id"]
+            for d in cached
+            if d.get("id")
+        }
 
-        disabled_ids = list(entry.options.get(OPT_AUTOMATIC_POLLING_DISABLED, []))
-        if not disabled_ids:
-            return
-
-        _LOGGER.info(
-            "BLE-first: startup check for %d device(s) that had polling disabled",
-            len(disabled_ids),
-        )
-
-        er = async_get_er(self._hass)
-        now = time.monotonic()
-        for dev_id in disabled_ids:
-            # Try to find device name from entity registry
-            name = dev_id
+        if not devices_by_id:
+            # No cached list: derive device IDs from entity registry.
+            # unique_id format: "<entry_id>:<subentry_id>:<dev_id>" or
+            # "<entry_id>:<dev_id>" — the last segment after splitting on ":"
+            # that is not the entry_id is the device_id.
+            from homeassistant.helpers.entity_registry import async_get as async_get_er
+            entry = getattr(self._coordinator, "config_entry", None)
+            entry_id = entry.entry_id if entry is not None else None
+            er = async_get_er(self._hass)
             for entity in er.entities.values():
                 if (
                     entity.platform == "googlefindmy"
                     and entity.domain == "device_tracker"
                     and entity.unique_id
-                    and dev_id in entity.unique_id
+                    and entry_id
+                    and entity.config_entry_id == entry_id
                 ):
-                    name = entity.original_name or entity.name or dev_id
-                    break
+                    # Strip entry_id prefix; last segment is the device id.
+                    uid = entity.unique_id
+                    parts = uid.split(":")
+                    dev_id = parts[-1] if len(parts) > 1 else uid
+                    if dev_id and dev_id not in devices_by_id:
+                        name = entity.original_name or entity.name or dev_id
+                        devices_by_id[dev_id] = name
 
+        if not devices_by_id:
+            _LOGGER.info("BLE-first: startup: no devices found, skipping")
+            return
+
+        # Collect all devices whose automatic polling is currently off.
+        # is_automatic_polling_enabled returns False both for devices that are
+        # explicitly disabled AND for devices that simply have no stored choice.
+        devices_to_check: list[tuple[str, str]] = [
+            (dev_id, name)
+            for dev_id, name in devices_by_id.items()
+            if not self._coordinator.is_automatic_polling_enabled(dev_id)
+        ]
+
+        if not devices_to_check:
+            _LOGGER.info("BLE-first: startup: all devices have polling enabled")
+            return
+
+        _LOGGER.info(
+            "BLE-first: startup check for %d device(s) with polling off",
+            len(devices_to_check),
+        )
+
+        now = time.monotonic()
+        for dev_id, name in devices_to_check:
             self._device_names[dev_id] = name
             ble_seen = await self._async_is_ble_present(dev_id, name)
 
