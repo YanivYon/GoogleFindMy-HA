@@ -163,9 +163,14 @@ class BlePresenceManager:
         import asyncio
 
         # Give HA a moment to finish loading all integrations and Bermuda.
-        await asyncio.sleep(10)
+        # 30 s is enough for most installs; Bermuda loads early but may need
+        # a few seconds after the HA_STARTED event.
+        await asyncio.sleep(30)
+
+        _LOGGER.warning("BLE-first: _async_startup_tick running")
 
         if not await self._async_is_bermuda_available():
+            _LOGGER.warning("BLE-first: startup: Bermuda unavailable, skipping")
             return
 
         # Build device list from the coordinator's cache when available, or fall
@@ -204,7 +209,7 @@ class BlePresenceManager:
                         devices_by_id[dev_id] = name
 
         if not devices_by_id:
-            _LOGGER.info("BLE-first: startup: no devices found, skipping")
+            _LOGGER.warning("BLE-first: startup: no devices found, skipping")
             return
 
         # Collect all devices whose automatic polling is currently off.
@@ -217,10 +222,10 @@ class BlePresenceManager:
         ]
 
         if not devices_to_check:
-            _LOGGER.info("BLE-first: startup: all devices have polling enabled")
+            _LOGGER.warning("BLE-first: startup: all devices have polling enabled")
             return
 
-        _LOGGER.info(
+        _LOGGER.warning(
             "BLE-first: startup check for %d device(s) with polling off",
             len(devices_to_check),
         )
@@ -231,10 +236,10 @@ class BlePresenceManager:
             ble_seen = await self._async_is_ble_present(dev_id, name)
 
             if ble_seen:
-                _LOGGER.info("BLE-first: startup: %s BLE-present, keeping polling off", dev_id)
+                _LOGGER.warning("BLE-first: startup: %s BLE-present, keeping polling off", dev_id)
                 self._states[dev_id] = BleState.BLE_PRESENT
             else:
-                _LOGGER.info(
+                _LOGGER.warning(
                     "BLE-first: startup: %s BLE-absent → switching to REMOTE", dev_id
                 )
                 self._absent_since[dev_id] = now - BLE_GRACE_PERIOD_S - 60
@@ -350,10 +355,18 @@ class BlePresenceManager:
     # ------------------------------------------------------------------
 
     async def _async_is_bermuda_available(self) -> bool:
-        """Return True if the Bermuda integration is loaded."""
-        if self._bermuda_available is None:
-            self._bermuda_available = _BERMUDA_DOMAIN in self._hass.config.components
-        return self._bermuda_available
+        """Return True if the Bermuda integration is loaded.
+
+        The result is cached only once Bermuda is confirmed available, so a
+        False result during startup (before Bermuda has loaded) does not
+        permanently disable BLE-first logic.
+        """
+        if self._bermuda_available:
+            return True
+        result = _BERMUDA_DOMAIN in self._hass.config.components
+        if result:
+            self._bermuda_available = True
+        return result
 
     async def _async_is_ble_present(self, device_id: str, name: str) -> bool:
         """Return True if Bermuda reports this device as recently seen."""
