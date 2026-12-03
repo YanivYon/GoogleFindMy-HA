@@ -1268,13 +1268,18 @@ FEATURE_FMDN_FINDER_ENABLED: bool = False
 FEATURE_BLE_FIRST_ENABLED: bool = True
 
 # How long (s) a tracker may be BLE-absent before Google polling resumes.
-BLE_GRACE_PERIOD_S: int = 60 * 60  # 60 minutes
+BLE_GRACE_PERIOD_S: int = 60 * 60  # 60 minutes (default)
 
 # Minimum interval (s) between Google locates while tracker is REMOTE.
-BLE_REMOTE_POLL_INTERVAL_S: int = 15 * 60  # 15 minutes
+BLE_REMOTE_POLL_INTERVAL_S: int = 15 * 60  # 15 minutes (default)
 
 # Max age (s) of a Bermuda last_seen timestamp to still count as present.
-BLE_SEEN_MAX_AGE_S: int = 5 * 60  # 5 minutes
+BLE_SEEN_MAX_AGE_S: int = 5 * 60  # 5 minutes (default)
+
+# Config entry option keys for BLE-first settings (overrride the defaults above).
+OPT_BLE_GRACE_PERIOD: str = "ble_grace_period"
+OPT_BLE_REMOTE_POLL_INTERVAL: str = "ble_remote_poll_interval"
+OPT_BLE_SEEN_MAX_AGE: str = "ble_seen_max_age"
 
 # --------------------------------------------------------------------------------------
 # Events & Repairs (auth status)

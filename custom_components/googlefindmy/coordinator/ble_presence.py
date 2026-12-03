@@ -29,7 +29,14 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-from ..const import BLE_GRACE_PERIOD_S, BLE_REMOTE_POLL_INTERVAL_S, BLE_SEEN_MAX_AGE_S
+from ..const import (
+    BLE_GRACE_PERIOD_S,
+    BLE_REMOTE_POLL_INTERVAL_S,
+    BLE_SEEN_MAX_AGE_S,
+    OPT_BLE_GRACE_PERIOD,
+    OPT_BLE_REMOTE_POLL_INTERVAL,
+    OPT_BLE_SEEN_MAX_AGE,
+)
 
 # Bermuda integration domain used to detect whether it is installed.
 _BERMUDA_DOMAIN = "bermuda"
@@ -84,6 +91,32 @@ class BlePresenceManager:
         self._bermuda_available: bool | None = None  # None = not yet checked
         self._unsub: Any = None
         self._unsub_timer: Any = None
+
+    # ------------------------------------------------------------------
+    # Config helpers
+    # ------------------------------------------------------------------
+
+    def _cfg(self, key: str, default: int) -> int:
+        """Read an integer option from the config entry, falling back to default."""
+        entry = getattr(self._coordinator, "config_entry", None)
+        if entry is None:
+            return default
+        val = entry.options.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+        return default
+
+    @property
+    def _grace_period(self) -> int:
+        return self._cfg(OPT_BLE_GRACE_PERIOD, BLE_GRACE_PERIOD_S)
+
+    @property
+    def _remote_poll_interval(self) -> int:
+        return self._cfg(OPT_BLE_REMOTE_POLL_INTERVAL, BLE_REMOTE_POLL_INTERVAL_S)
+
+    @property
+    def _seen_max_age(self) -> int:
+        return self._cfg(OPT_BLE_SEEN_MAX_AGE, BLE_SEEN_MAX_AGE_S)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -242,7 +275,7 @@ class BlePresenceManager:
                 _LOGGER.info(
                     "BLE-first: startup: %s BLE-absent → switching to REMOTE", dev_id
                 )
-                self._absent_since[dev_id] = now - BLE_GRACE_PERIOD_S - 60
+                self._absent_since[dev_id] = now - self._grace_period - 60
                 self._states[dev_id] = BleState.REMOTE
                 self._coordinator.async_set_automatic_polling(dev_id, True)
                 self._coordinator.force_poll_due()
@@ -294,13 +327,14 @@ class BlePresenceManager:
         absent_since = self._absent_since.setdefault(device_id, now)
         absent_s = now - absent_since
 
-        if absent_s < BLE_GRACE_PERIOD_S:
+        grace = self._grace_period
+        if absent_s < grace:
             if current != BleState.BLE_MISSING_GRACE:
                 _LOGGER.debug(
                     "BLE-first: %s not seen (grace %ds/%ds) – polling still off",
                     device_id,
                     int(absent_s),
-                    BLE_GRACE_PERIOD_S,
+                    grace,
                 )
             self._states[device_id] = BleState.BLE_MISSING_GRACE
             self._coordinator.async_set_automatic_polling(device_id, False)
@@ -311,7 +345,7 @@ class BlePresenceManager:
             _LOGGER.info(
                 "BLE-first: %s absent >%d min – switching to REMOTE Google polling",
                 device_id,
-                BLE_GRACE_PERIOD_S // 60,
+                grace // 60,
             )
             self._states[device_id] = BleState.REMOTE
             self._coordinator.async_set_automatic_polling(device_id, True)
@@ -320,13 +354,14 @@ class BlePresenceManager:
             self._last_remote_poll[device_id] = now
             return
 
-        # Already REMOTE – check if 15 min interval elapsed
+        # Already REMOTE – check if poll interval elapsed
         last_poll = self._last_remote_poll.get(device_id, 0.0)
-        if now - last_poll >= BLE_REMOTE_POLL_INTERVAL_S:
+        poll_interval = self._remote_poll_interval
+        if now - last_poll >= poll_interval:
             _LOGGER.debug(
                 "BLE-first: %s REMOTE – triggering Google poll (interval %d min)",
                 device_id,
-                BLE_REMOTE_POLL_INTERVAL_S // 60,
+                poll_interval // 60,
             )
             self._coordinator.force_poll_due()
             self._last_remote_poll[device_id] = now
@@ -392,7 +427,7 @@ class BlePresenceManager:
             try:
                 import time as _time
                 age = _time.time() - float(last_seen)
-                return age < BLE_SEEN_MAX_AGE_S
+                return age < self._seen_max_age
             except (TypeError, ValueError):
                 pass
 

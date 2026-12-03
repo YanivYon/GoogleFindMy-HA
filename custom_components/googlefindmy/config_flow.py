@@ -126,6 +126,9 @@ from .const import (
     DATA_DISCOVERY_IMPORTED_MTIME,
     DATA_SECRET_BUNDLE,
     DATA_SUBENTRY_KEY,
+    BLE_GRACE_PERIOD_S,
+    BLE_REMOTE_POLL_INTERVAL_S,
+    BLE_SEEN_MAX_AGE_S,
     DEFAULT_ACCURACY_GATE_ENABLED,
     DEFAULT_CONTRIBUTOR_MODE,
     DEFAULT_DELETE_CACHES_ON_REMOVE,
@@ -147,6 +150,9 @@ from .const import (
     NON_DEVICE_SUBENTRY_KEYS,
     NON_DEVICE_SUBENTRY_TYPES,
     OPT_ACCURACY_GATE_ENABLED,
+    OPT_BLE_GRACE_PERIOD,
+    OPT_BLE_REMOTE_POLL_INTERVAL,
+    OPT_BLE_SEEN_MAX_AGE,
     OPT_CONTRIBUTOR_MODE,
     OPT_DELETE_CACHES_ON_REMOVE,
     OPT_DEVICE_POLL_DELAY,
@@ -9611,6 +9617,11 @@ class OptionsFlowHandler(OptionsFlowBase, _OptionsFlowMixin, _ContainerLoginMixi
             OPT_ACCURACY_GATE_ENABLED: _get(
                 OPT_ACCURACY_GATE_ENABLED, DEFAULT_ACCURACY_GATE_ENABLED
             ),
+            OPT_BLE_GRACE_PERIOD: _get(OPT_BLE_GRACE_PERIOD, BLE_GRACE_PERIOD_S),
+            OPT_BLE_REMOTE_POLL_INTERVAL: _get(
+                OPT_BLE_REMOTE_POLL_INTERVAL, BLE_REMOTE_POLL_INTERVAL_S
+            ),
+            OPT_BLE_SEEN_MAX_AGE: _get(OPT_BLE_SEEN_MAX_AGE, BLE_SEEN_MAX_AGE_S),
             # Advanced override (F3): additional secrets.json watch paths, one per
             # line. Empty by default; the zero-config container-data path is
             # watched automatically without this option. Rendered as a text block
@@ -9740,6 +9751,19 @@ class OptionsFlowHandler(OptionsFlowBase, _OptionsFlowMixin, _ContainerLoginMixi
         _register(vol.Optional(OPT_SPEED_GATE_ENABLED), bool)
         _register(vol.Optional(OPT_ROUNDTRIP_CONFIRM), bool)
         _register(vol.Optional(OPT_ACCURACY_GATE_ENABLED), bool)
+        # BLE-first hybrid tracking timings
+        _register(
+            vol.Optional(OPT_BLE_GRACE_PERIOD),
+            vol.All(vol.Coerce(int), vol.Range(min=60, max=86400)),
+        )
+        _register(
+            vol.Optional(OPT_BLE_REMOTE_POLL_INTERVAL),
+            vol.All(vol.Coerce(int), vol.Range(min=60, max=3600)),
+        )
+        _register(
+            vol.Optional(OPT_BLE_SEEN_MAX_AGE),
+            vol.All(vol.Coerce(int), vol.Range(min=30, max=1800)),
+        )
         # Advanced override (F3): extra secrets.json watch paths (one per line).
         if selector is not None:
             _register(
